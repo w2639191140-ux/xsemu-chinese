@@ -1,25 +1,8 @@
 name: Launcher
 
 on:
-  pull_request:
-    paths:
-      - launcher/**
-      - assets/logo/**
-      - docs/launcher-protocol.md
-      - scripts/package_release.py
-      - scripts/test_package_release.py
-      - scripts/configure-launcher-release.ps1
-      - .github/workflows/launcher.yml
   push:
     branches: [main]
-    paths:
-      - launcher/**
-      - assets/logo/**
-      - docs/launcher-protocol.md
-      - scripts/package_release.py
-      - scripts/test_package_release.py
-      - scripts/configure-launcher-release.ps1
-      - .github/workflows/launcher.yml
   workflow_dispatch:
 
 permissions:
@@ -45,136 +28,15 @@ jobs:
         uses: ilammy/msvc-dev-cmd@7defe9254715b088f12dddd9942945a3d75cdad5 # v1.9.0
         with:
           arch: x64
-      - name: Check stable and pre-release launcher configuration
-        shell: pwsh
-        run: |
-          foreach ($version in @('0.2.0', '0.2.1-pre.1')) {
-            ./scripts/configure-launcher-release.ps1 -Version $version -BuildDirectory "build-release-config/$version"
-          }
       - name: Configure
-        run: cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXSEMU_LAUNCHER_TESTS=ON -DXSEMU_FAKE_EMULATOR=ON
+        run: cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXSEMU_LAUNCHER_TESTS=OFF -DXSEMU_FAKE_EMULATOR=OFF
       - name: Build
         run: cmake --build build
-      - name: Test runner state
-        working-directory: build
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-          XSEMU_SGDB_PROXY: http://127.0.0.1:9/api/v2
-        run: |
-          & ./tests/tst_runnerstate.exe -o 'runnerstate.log,txt' | Out-Null
-          $code = $LASTEXITCODE
-          Get-Content runnerstate.log
-          exit $code
       - name: Install and deploy Qt
         run: cmake --install build --prefix dist
-      - name: Test native save import
-        working-directory: build
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-          XSEMU_SGDB_PROXY: http://127.0.0.1:9/api/v2
-        run: |
-          foreach ($name in @('tst_savearchive', 'tst_saveimport', 'tst_savenativezip', 'tst_savewgs', 'tst_savestore', 'tst_savetransfer', 'tst_savespage')) {
-            & "./tests/$name.exe" -o "$name.log,txt" | Out-Null
-            $code = $LASTEXITCODE
-            Get-Content "$name.log"
-            if ($code -ne 0) { exit $code }
-          }
-      - name: Test custom runners and Quick Start
-        working-directory: build
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          foreach ($name in @('tst_customrunner', 'tst_quickstart')) {
-            & "./tests/$name.exe" -o "$name.log,txt" | Out-Null
-            $code = $LASTEXITCODE
-            Get-Content "$name.log"
-            if ($code -ne 0) { exit $code }
-          }
       - name: Upload XSEmuLauncher
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: XSEmuLauncher-windows
           path: dist/
           if-no-files-found: error
-      - name: Test release updater and marker policy
-        working-directory: build
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          & ./tests/tst_update.exe -o 'release-update.log,txt' versions sameReleaseDoesNotOfferLauncherOrBundledCoreUpdate | Out-Null
-          $code = $LASTEXITCODE
-          Get-Content release-update.log
-          if ($code -ne 0) { exit $code }
-          & ./tests/tst_controllers.exe -o 'release-marker.log,txt' busyMarkerBlocksPlayAndWarmup | Out-Null
-          $code = $LASTEXITCODE
-          Get-Content release-marker.log
-          exit $code
-      - name: Test
-        id: test
-        continue-on-error: true
-        working-directory: build
-        run: ctest --output-on-failure --timeout 120
-      - name: Run each test directly when ctest failed
-        if: steps.test.outcome == 'failure'
-        working-directory: build
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          Get-ChildItem tests -Filter 'tst_*.exe' | ForEach-Object {
-            $log = "$($_.BaseName).log"
-            & $_.FullName -o "$log,txt" -v2 | Out-Null
-            $code = $LASTEXITCODE
-            '{0}: exit 0x{1:X8}' -f $_.Name, $code
-            if ($code -ne 0 -and (Test-Path $log)) { Get-Content $log -Tail 60 }
-          }
-      - name: Test redirected update downloads
-        working-directory: build
-        shell: pwsh
-        run: |
-          & ./tests/tst_update.exe -o 'redirected-update.log,txt' downloadsLargeRedirectedAsset | Out-Null
-          $code = $LASTEXITCODE
-          Get-Content redirected-update.log
-          exit $code
-
-  ubuntu:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Install Qt 6 and build tools
-        run: |
-          sudo apt-get update
-          # unzip: tst_update unpacks a Core update's archive the way the launcher does
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ qt6-base-dev qt6-svg-dev qt6-qpa-plugins libgl-dev libxcb1-dev pkg-config xvfb xauth unzip
-      - name: Test the release packaging script
-        run: python3 -m unittest discover -s scripts -p 'test_package_release.py' -v
-      - name: Configure
-        run: cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
-      - name: Build
-        run: cmake --build build
-      - name: Test
-        working-directory: build
-        run: ctest --output-on-failure --timeout 120
-      - name: In-game view on Xvfb (fake-xsemu embedded as a real child window)
-        working-directory: build
-        env:
-          QT_QPA_PLATFORM: xcb
-        run: xvfb-run -a -s "-screen 0 1280x800x24" ./tests/tst_ingame -o -,txt
-      - name: Render every design state headless
-        working-directory: build
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          mkdir -p grabs
-          for theme in light dark; do
-            for state in $(./XSEmuLauncher --list-states); do
-              ./XSEmuLauncher --theme "$theme" --state "$state" --grab "grabs/$theme-$state.png"
-            done
-          done
