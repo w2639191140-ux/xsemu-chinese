@@ -1,0 +1,520 @@
+#include "EmulatorController.h"
+
+#include "AppSettings.h"
+#include "EmulatorBuild.h"
+#include "HardwareInfo.h"
+#include "Paths.h"
+#include "ProcessGate.h"
+#include "ProcessTree.h"
+#include "LaunchConfig.h"
+#include "NativeWindow.h"
+#include "RunnerManager.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QLocalServer>
+#include <QLocalSocket>
+
+#include <atomic>
+
+namespace {
+std::atomic<int> g_pipeCounter{0};
+
+bool GameManifestMissing(const Game& game)
+{
+    return !QFileInfo(game.configPath).isFile();
+}
+}
+
+EmulatorController::EmulatorController(AppSettings& settings, ProcessGate& gate, QObject* parent)
+    : QObject(parent)
+    , m_settings(settings)
+    , m_gate(gate)
+{
+    qRegisterMetaType<EmulatorController::ExitInfo>();
+    m_killTimer.setSingleShot(true);
+    m_killTimer.setInterval(kStopGraceMs);
+    connect(&m_killTimer, &QTimer::timeout, this, [this] {
+        if (m_process && m_process->state() != QProcess::NotRunning) {
+            m_killed = true;
+            m_process->killTree();
+        }
+    });
+    m_windowTimer.setInterval(250);
+    connect(&m_windowTimer, &QTimer::timeout, this, &EmulatorController::pollGameWindow);
+    m_memoryTimer.setInterval(2000);
+    connect(&m_memoryTimer, &QTimer::timeout, this, &EmulatorController::pollMemory);
+}
+
+EmulatorController::~EmulatorController()
+{
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        m_process->disconnect(this);
+        m_process->killTree();
+        m_process->waitForFinished(2000);
+    }
+}
+
+qint64 EmulatorController::launchNeedMb() const
+{
+    return m_settings.launchNeedMb() + kRamFloorMb;
+}
+
+const RunnerSpec& EmulatorController::runnerFor(const Game& game) const
+{
+    const RunnerSpec* spec = m_runners ? m_runners->spec(m_settings.runnerFor(game.titleId())) : nullptr;
+    return spec ? *spec : Runners::xsemu();
+}
+
+const RunnerSpec& EmulatorController::runner() const
+{
+    const RunnerSpec* spec = m_runners ? m_runners->spec(m_runnerId) : nullptr;
+    return spec ? *spec : Runners::xsemu();
+}
+
+EmulatorController::LaunchCheck EmulatorController::checkLaunch(const Game& game) const
+{
+    LaunchCheck c;
+    if (!m_gate.isFree()) {
+        c.problem = LaunchCheck::Problem::Busy;
+        c.reason = m_gate.blockedReason(ProcessGate::Action::LaunchGame);
+        return c;
+    }
+    if (const ProcessGate::External other = m_gate.external(); other.busy()) {
+        c.problem = LaunchCheck::Problem::OtherEmulatorRunning;
+        c.processes = other.processes;
+        c.marker = other.marker;
+        c.reason = other.reason();
+        return c;
+    }
+    const RunnerSpec& spec = runnerFor(game);
+    const QString emulator = m_settings.emulatorPath();
+    if (!spec.isBuiltIn()) {
+        if (!m_runners->isRunnable(spec.id)) {
+            c.problem = LaunchCheck::Problem::RunnerNotInstalled;
+            c.reason = QStringLiteral("%1 使用 %2 运行，但该运行器未安装。请在运行器页面安装，或为此游戏选择其他运行器。").arg(game.title(), spec.name);
+            return c;
+        }
+    } else if (!QFileInfo(emulator).isExecutable()) {
+        c.problem = LaunchCheck::Problem::EmulatorMissing;
+        c.reason = QStringLiteral("在 %1 未找到 XSEmu Core。").arg(QDir::toNativeSeparators(emulator));
+        return c;
+    } else if (const EmulatorBuild build = EmulatorBuild::probe(emulator); !build.capable) {
+        c.problem = LaunchCheck::Problem::EmulatorTooOld;
+        c.reason = build.problem();
+        return c;
+    }
+    if (!QFileInfo(game.folder).isDir() || GameManifestMissing(game)) {
+        c.problem = LaunchCheck::Problem::GameFilesMissing;
+        c.reason = QStringLiteral("游戏文件夹 %1 缺失或没有 MicrosoftGame.config。").arg(QDir::toNativeSeparators(game.folder));
+        return c;
+    }
+    if (!game.exeExists) {
+        c.problem = LaunchCheck::Problem::GameFilesMissing;
+        c.reason = game.executables.isEmpty()
+            ? QStringLiteral("MicrosoftGame.config 未指定可执行文件。")
+            : QStringLiteral("MicrosoftGame.config 指定了 %1，但游戏文件夹中没有该文件。").arg(game.executables.join(QStringLiteral(", ")));
+        return c;
+    }
+    const quint64 avail = HardwareInfo::availableRam();
+    c.needMb = launchNeedMb();
+    c.freeMb = static_cast<qint64>(avail / (1024 * 1024));
+    if (avail > 0 && c.freeMb < c.needMb) {
+        c.problem = LaunchCheck::Problem::NotEnoughRam;
+        c.reason = QStringLiteral("可用内存不足，无法启动：%1 需要约 %2 GB 可用空间，而此电脑只有 %3 GB 可用。")
+                       .arg(game.title(), QString::number(c.needMb / 1024.0, 'f', 1), QString::number(c.freeMb / 1024.0, 'f', 1));
+    }
+    return c;
+}
+
+QString EmulatorController::hwndToHex(quintptr hwnd)
+{
+    return QString::number(static_cast<qulonglong>(hwnd), 16);
+}
+
+QStringList EmulatorController::runArguments(const QString& gameFolder, quintptr hostWindow, const QString& pipeName)
+{
+    QStringList args{QStringLiteral("run")};
+    if (hostWindow != 0)
+        args << QStringLiteral("--host-hwnd") << hwndToHex(hostWindow);
+    if (!pipeName.isEmpty())
+        args << QStringLiteral("--control-pipe") << pipeName;
+    args << QDir::toNativeSeparators(gameFolder);
+    return args;
+}
+
+bool EmulatorController::start(const Game& game, quintptr hostWindow, QString* error)
+{
+    const LaunchCheck check = checkLaunch(game);
+    if (!check.ok()) {
+        if (error)
+            *error = check.reason;
+        return false;
+    }
+    if (!m_gate.acquire(ProcessGate::Owner::Game, game.title(), [this] { stop(); })) {
+        if (error)
+            *error = m_gate.blockedReason(ProcessGate::Action::LaunchGame);
+        return false;
+    }
+
+    const RunnerSpec& spec = runnerFor(game);
+    m_runnerId = spec.id;
+    m_gameWindow = 0;
+    m_windowReady = false;
+    m_recentOutput.clear();
+    m_game = game;
+    m_stats = {};
+    m_hello.reset();
+    m_helloAfterMs = -1;
+    m_launchClock.start();
+    m_exitLine.reset();
+    m_buffer.clear();
+    m_stopRequested = false;
+    m_killed = false;
+    m_playedMs = 0;
+    m_playClock.invalidate();
+    m_overlay = spec.canOverlay && m_settings.gameOverrides(game.titleId()).value(QStringLiteral("overlay"), m_settings.overlayDefault()).toBool();
+    if (!spec.isBuiltIn())
+        return startRunner(spec, game, error);
+    LaunchConfig::prepareTitle(m_settings, game.titleId());
+
+    m_pipeName = QStringLiteral("xsemu-%1-%2").arg(QCoreApplication::applicationPid()).arg(++g_pipeCounter);
+    delete m_server;
+    m_server = new QLocalServer(this);
+    m_server->setSocketOptions(QLocalServer::UserAccessOption);
+    QLocalServer::removeServer(m_pipeName);
+    if (!m_server->listen(m_pipeName)) {
+        if (error)
+            *error = QStringLiteral("无法打开控制管道：%1").arg(m_server->errorString());
+        m_gate.release(ProcessGate::Owner::Game);
+        return false;
+    }
+    connect(m_server, &QLocalServer::newConnection, this, &EmulatorController::onNewConnection);
+
+    auto* p = new ProcessTree(this);
+    m_process = p;
+    p->setProcessEnvironment(LaunchConfig::runEnvironment(QProcessEnvironment::systemEnvironment(), m_settings, game.titleId()));
+    p->setWorkingDirectory(QFileInfo(m_settings.emulatorPath()).absolutePath());
+    p->setProcessChannelMode(QProcess::MergedChannels);
+    connect(p, &QProcess::readyReadStandardOutput, this, [this, p] {
+        while (p->canReadLine())
+            emit logLine(QString::fromUtf8(p->readLine()).trimmed());
+    });
+    connect(p, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) { onFinished(code, static_cast<int>(status)); });
+    connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart)
+            onFinished(-1, static_cast<int>(QProcess::CrashExit));
+        Q_UNUSED(p);
+    });
+
+    setState(State::Booting);
+    p->startTree(m_settings.emulatorPath(), runArguments(game.folder, hostWindow, m_pipeName));
+    m_memoryTimer.start();
+    return true;
+}
+
+void EmulatorController::send(const QByteArray& line)
+{
+    if (m_socket && m_socket->state() == QLocalSocket::ConnectedState)
+        m_socket->write(line);
+}
+
+void EmulatorController::pause()
+{
+    if (m_state == State::Running || m_state == State::Booting)
+        send(Protocol::Command::pause());
+}
+
+void EmulatorController::resume()
+{
+    if (m_state == State::Paused)
+        send(Protocol::Command::resume());
+}
+
+void EmulatorController::setOverlay(bool on)
+{
+    m_overlay = on;
+    send(Protocol::Command::overlay(on));
+    emit statsChanged();
+}
+
+void EmulatorController::focusGame()
+{
+    if (m_gameWindow)
+        NativeWindow::activate(m_gameWindow);
+    else
+        send(Protocol::Command::focus());
+}
+
+bool EmulatorController::startRunner(const RunnerSpec& spec, const Game& game, QString* error)
+{
+    const QString program = m_runners->status(spec.id).executable;
+    const QString exe = QDir(game.folder).filePath(game.exe);
+    const auto tokens = spec.tokens(game.folder, exe, game.titleId(), LaunchConfig::deviceType(m_settings, game.titleId()), 0);
+    if (const QString why = spec.writeConfig(tokens); !why.isEmpty()) {
+        if (error)
+            *error = why;
+        m_gate.release(ProcessGate::Owner::Game);
+        return false;
+    }
+    auto* p = new ProcessTree(this);
+    m_process = p;
+    p->setProcessEnvironment(spec.processEnvironment(tokens, m_settings.runnerOptions(spec.id)));
+    p->setWorkingDirectory(QFileInfo(program).absolutePath());
+    p->setProcessChannelMode(QProcess::MergedChannels);
+    connect(p, &QProcess::readyReadStandardOutput, this, [this, p] {
+        while (p->canReadLine())
+            onRunnerOutput(QString::fromUtf8(p->readLine()).trimmed());
+    });
+    connect(p, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) { onFinished(code, static_cast<int>(status)); });
+    connect(p, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart)
+            onFinished(-1, static_cast<int>(QProcess::CrashExit));
+    });
+    m_windowReady = spec.windowReadyLine.isEmpty();
+    m_killTimer.setInterval(spec.stopGraceMs);
+    setState(State::Booting);
+    p->startTree(program, RunnerSpec::expand(spec.launchArgs, tokens));
+    m_windowTimer.start();
+    m_memoryTimer.start();
+    pollMemory();
+    return true;
+}
+
+void EmulatorController::onRunnerOutput(const QString& line)
+{
+    if (line.isEmpty())
+        return;
+    emit logLine(line);
+    m_recentOutput << line;
+    if (m_recentOutput.size() > 40)
+        m_recentOutput.removeFirst();
+    if (!m_windowReady && line.contains(runner().windowReadyLine))
+        m_windowReady = true;
+}
+
+void EmulatorController::pollGameWindow()
+{
+    if (!m_process || m_state == State::Stopping || !m_windowReady)
+        return;
+    if (m_gameWindow && NativeWindow::exists(m_gameWindow))
+        return;
+    // the window may also be replaced (a runner respawns its engine when the title relaunches)
+    const quintptr w = NativeWindow::findTopLevel(m_process->pids());
+    if (w == m_gameWindow)
+        return;
+    m_gameWindow = w;
+    if (w && m_state == State::Booting) {
+        m_playClock.start();
+        setState(State::Running);
+    }
+    emit gameWindowChanged();
+}
+
+void EmulatorController::stop()
+{
+    if (!m_process || m_process->state() == QProcess::NotRunning || m_stopRequested)
+        return;
+    m_stopRequested = true;
+    setState(State::Stopping);
+    const RunnerSpec& spec = runner();
+    if (m_socket && m_socket->state() == QLocalSocket::ConnectedState)
+        send(Protocol::Command::stop());
+    else if (m_gameWindow && (spec.stop == RunnerSpec::Stop::CloseWindow || spec.stop == RunnerSpec::Stop::SysCommandClose))
+        NativeWindow::requestClose(m_gameWindow, spec.stop == RunnerSpec::Stop::SysCommandClose);
+    else if (spec.stop == RunnerSpec::Stop::Kill)
+        m_killTimer.setInterval(0);
+    else
+        m_process->terminate();
+    m_killTimer.start();
+}
+
+void EmulatorController::onNewConnection()
+{
+    while (QLocalSocket* s = m_server->nextPendingConnection()) {
+        if (m_socket) {
+            s->disconnectFromServer();
+            s->deleteLater();
+            continue;
+        }
+        m_socket = s;
+        connect(s, &QLocalSocket::readyRead, this, &EmulatorController::onSocketReadyRead);
+        connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
+        if (m_overlay)
+            send(Protocol::Command::overlay(true));
+        if (m_stopRequested)
+            send(Protocol::Command::stop());
+    }
+}
+
+void EmulatorController::onSocketReadyRead()
+{
+    if (!m_socket)
+        return;
+    m_buffer += m_socket->readAll();
+    qsizetype nl;
+    while ((nl = m_buffer.indexOf('\n')) >= 0) {
+        const QByteArray line = m_buffer.left(nl);
+        m_buffer.remove(0, nl + 1);
+        handle(Protocol::parse(line));
+    }
+}
+
+void EmulatorController::handle(const Protocol::Event& ev)
+{
+    if (const auto* h = std::get_if<Protocol::Hello>(&ev)) {
+        m_hello = *h;
+        m_helloAfterMs = m_launchClock.isValid() ? m_launchClock.elapsed() : 0;
+        emit helloReceived();
+    } else if (const auto* s = std::get_if<Protocol::State>(&ev)) {
+        if (m_stopRequested)
+            return;
+        switch (s->state) {
+        case Protocol::GameState::Booting: setState(State::Booting); break;
+        case Protocol::GameState::Running:
+            if (!m_playClock.isValid())
+                m_playClock.start();
+            setState(State::Running);
+            break;
+        case Protocol::GameState::Paused: setState(State::Paused); break;
+        case Protocol::GameState::Stopping: setState(State::Stopping); break;
+        case Protocol::GameState::Unknown: break;
+        }
+    } else if (const auto* st = std::get_if<Protocol::Stats>(&ev)) {
+        const qint64 held = m_stats.heldBytes;
+        m_stats = Stats{st->fps, st->frameMs, st->ramFreeMb, st->vramUsedMb, st->vramBudgetMb, st->stalls, st->worstMs, st->pipelines, st->compiling, held, ++m_statsSamples};
+        emit statsChanged();
+    } else if (const auto* k = std::get_if<Protocol::Key>(&ev)) {
+        emit keyPressed(k->key);
+    } else if (const auto* e = std::get_if<Protocol::Exit>(&ev)) {
+        m_exitLine = *e;
+    }
+}
+
+void EmulatorController::pollMemory()
+{
+    if (!m_process)
+        return;
+    const qint64 held = m_process->heldBytes();
+    bool changed = held != m_stats.heldBytes;
+    m_stats.heldBytes = held;
+    if (!runner().isBuiltIn()) {
+        // a runner reports nothing to us: show the free RAM we measure ourselves
+        const qint64 freeMb = static_cast<qint64>(HardwareInfo::availableRam() / (1024 * 1024));
+        changed = changed || m_stats.ramFreeMb != freeMb;
+        m_stats.ramFreeMb = freeMb;
+    }
+    if (changed)
+        emit statsChanged();
+}
+
+void EmulatorController::onFinished(int exitCode, int exitStatus)
+{
+    if (m_state == State::Idle)
+        return;
+    // read whatever the pipe still holds (the exit line is the last thing written)
+    if (m_socket) {
+        m_socket->waitForReadyRead(50);
+        onSocketReadyRead();
+    }
+    m_killTimer.stop();
+    m_killTimer.setInterval(kStopGraceMs);
+    m_memoryTimer.stop();
+    m_windowTimer.stop();
+    if (m_gameWindow) {
+        m_gameWindow = 0;
+        emit gameWindowChanged();
+    }
+
+    ExitInfo info;
+    info.game = m_game;
+    info.exitCode = exitCode;
+    info.killed = m_killed;
+    info.at = QDateTime::currentDateTime();
+    if (m_playClock.isValid())
+        info.playedSeconds = m_playClock.elapsed() / 1000;
+    if (m_exitLine) {
+        info.sawExitLine = true;
+        info.message = m_exitLine->message;
+        switch (m_exitLine->reason) {
+        case Protocol::ExitReason::Stopped: info.kind = ExitInfo::Kind::Stopped; break;
+        case Protocol::ExitReason::TitleExit: info.kind = ExitInfo::Kind::TitleExit; break;
+        case Protocol::ExitReason::Crash: info.kind = ExitInfo::Kind::Crash; break;
+        case Protocol::ExitReason::DeviceRemoved: info.kind = ExitInfo::Kind::DeviceRemoved; break;
+        case Protocol::ExitReason::Error: info.kind = ExitInfo::Kind::Error; break;
+        case Protocol::ExitReason::Unknown: info.kind = ExitInfo::Kind::Crash; break;
+        }
+        if (m_exitLine->code != 0 && exitCode == 0)
+            info.exitCode = m_exitLine->code;
+    } else if (m_stopRequested) {
+        info.kind = ExitInfo::Kind::Stopped;
+    } else if (!runner().isBuiltIn() && exitStatus == static_cast<int>(QProcess::NormalExit)) {
+        // third-party runners: 0 normal, 1 a setup error, DXGI_ERROR_DEVICE_REMOVED, anything else a crash
+        const quint32 code = static_cast<quint32>(exitCode);
+        QString error;
+        for (auto it = m_recentOutput.crbegin(); it != m_recentOutput.crend() && error.isEmpty(); ++it) {
+            if (it->startsWith(QLatin1String("错误：")))
+                error = it->mid(6).trimmed();
+        }
+        if (code == 0)
+            info.kind = ExitInfo::Kind::TitleExit;
+        else if (code == 0x887A0005u)
+            info.kind = ExitInfo::Kind::DeviceRemoved;
+        else if (code == 1)
+            info.kind = ExitInfo::Kind::Error;
+        else
+            info.kind = ExitInfo::Kind::Crash;
+        info.message = !error.isEmpty() ? error : (code == 0 ? QString() : m_recentOutput.mid(qMax(0, int(m_recentOutput.size()) - 3)).join(QLatin1Char('\n')));
+    } else if (exitCode == -1 && exitStatus == static_cast<int>(QProcess::CrashExit) && m_process && m_process->error() == QProcess::FailedToStart) {
+        info.kind = ExitInfo::Kind::Error;
+        info.message = QStringLiteral("无法启动 XSEmu Core：%1").arg(m_process->errorString());
+    } else {
+        info.kind = ExitInfo::Kind::Crash;
+    }
+
+    if (m_playClock.isValid())
+        m_settings.addPlayTime(m_game.titleId(), info.playedSeconds, info.at);
+
+    if (m_socket) {
+        m_socket->disconnect(this);
+        m_socket->deleteLater();
+        m_socket = nullptr;
+    }
+    if (m_server) {
+        m_server->close();
+        m_server->deleteLater();
+        m_server = nullptr;
+    }
+    if (m_process) {
+        m_process->disconnect(this);
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
+    m_lastExit = info;
+    m_gate.release(ProcessGate::Owner::Game);
+    setState(State::Idle);
+    emit exited(info);
+}
+
+void EmulatorController::setState(State s)
+{
+    if (m_state == s)
+        return;
+    m_state = s;
+    m_gate.setPaused(s == State::Paused);
+    emit stateChanged(s);
+}
+
+void EmulatorController::simulateForScreenshot(State state, const Game& game, const Stats& stats)
+{
+    m_game = game;
+    m_runnerId = runnerFor(game).id;
+    m_stats = stats;
+    if (state != State::Idle && m_gate.isFree())
+        m_gate.acquire(ProcessGate::Owner::Game, game.title(), [this] { simulateForScreenshot(State::Idle, m_game, {}); });
+    if (state == State::Idle)
+        m_gate.release(ProcessGate::Owner::Game);
+    setState(state);
+    emit statsChanged();
+}

@@ -1,0 +1,414 @@
+#include "RunsWithPicker.h"
+
+#include "RunnerUi.h"
+#include "app/Services.h"
+#include "core/HardwareInfo.h"
+#include "widgets/Badge.h"
+#include "widgets/Button.h"
+#include "widgets/Card.h"
+#include "widgets/Icon.h"
+#include "widgets/Text.h"
+
+#include <QEvent>
+#include <QFontMetrics>
+#include <QHBoxLayout>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QScrollArea>
+#include <QStyle>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <functional>
+
+namespace {
+
+// How a runner shows on this PC, in the picker's words.
+QString pickerLine(Services& s, const RunnerSpec& spec)
+{
+    using S = RunnerManager::State;
+    const RunnerManager::Status st = s.runners.status(spec.id);
+    const QString shows = spec.isBuiltIn() ? QStringLiteral("将游戏嵌入此窗口") : QStringLiteral("打开独立窗口");
+    switch (st.state) {
+    case S::BuiltIn: return QStringLiteral("Built in \u00B7 %1").arg(shows);
+    case S::Installed: return QStringLiteral("Installed \u00B7 %1 \u00B7 its own shader cache").arg(shows);
+    case S::UpdateAvailable: return QStringLiteral("Installed, update available \u00B7 %1").arg(shows);
+    case S::Installing: return QStringLiteral("Installing now \u00B7 %1").arg(shows);
+    case S::Uninstalling: return QStringLiteral("正在卸载");
+    case S::Moving: return QStringLiteral("Moving to a new folder \u00B7 %1").arg(shows);
+    case S::NotInstalled:
+        return spec.install == RunnerSpec::Install::BuildFromSource ? QStringLiteral("Not installed \u00B7 builds from source on this PC")
+                                                                    : QStringLiteral("Not installed \u00B7 downloads the pinned release");
+    case S::Failed: return QStringLiteral("上次安装失败");
+    case S::Unavailable: return spec.windowsOnly ? QStringLiteral("仅可在 Windows 上运行") : QStringLiteral("在此电脑上不可用");
+    }
+    return {};
+}
+
+QWidget* runnerIcon(const RunnerSpec& spec, int size)
+{
+    if (spec.isBuiltIn())
+        return new BrandMark(size);
+    auto* tile = new Card(Card::Kind::Sunken, Metrics::RadiusMd);
+    tile->setShadow(false);
+    tile->setFixedSize(size, size);
+    auto* l = new QVBoxLayout(tile);
+    l->setContentsMargins(0, 0, 0, 0);
+    l->addWidget(new IconView(QStringLiteral("runner"), Theme::Role::Text2, size / 2), 0, Qt::AlignCenter);
+    return tile;
+}
+
+// One runner in the picker; the chosen one has the accent wash and a check.
+class RunnerRow : public QWidget {
+public:
+    RunnerRow(Services& s, const RunnerSpec& spec, bool chosen, bool isDefault, bool recommended, std::function<void()> onPick,
+              std::function<void()> onInstall)
+        : m_chosen(chosen)
+        , m_onPick(std::move(onPick))
+    {
+        using S = RunnerManager::State;
+        setObjectName(QStringLiteral("runsWith-") + spec.id);
+        const RunnerManager::Status st = s.runners.status(spec.id);
+        m_pickable = s.runners.isRunnable(spec.id);
+        setCursor(m_pickable ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        auto* h = new QHBoxLayout(this);
+        h->setContentsMargins(12, 10, 12, 10);
+        h->setSpacing(12);
+        h->addWidget(runnerIcon(spec, 30), 0, Qt::AlignTop);
+        auto* mid = new QVBoxLayout;
+        mid->setSpacing(4);
+        auto* title = new QHBoxLayout;
+        title->setSpacing(8);
+        title->addWidget(new Label(spec.name, Label::Style::SmallStrong));
+        if (isDefault)
+            title->addWidget(new Label(QStringLiteral("默认"), Label::Style::Caption, Theme::Role::Text3));
+        if (Badge* b = RunnerUi::vendorBadge(spec))
+            title->addWidget(b);
+        title->addStretch(1);
+        mid->addLayout(title);
+        auto* precache = new Badge;
+        precache->setObjectName(QStringLiteral("runnerPrecache"));
+        RunnerUi::updatePrecacheBadge(precache, spec, s.settings.xsemuWarmup());
+        mid->addWidget(precache, 0, Qt::AlignLeft);
+        if (recommended) {
+            auto* rec = new Badge(QStringLiteral("为你的显卡推荐"), Theme::Tone::Accent);
+            rec->setIcon(QStringLiteral("check"));
+            auto* rl = new QHBoxLayout;
+            rl->addWidget(rec);
+            rl->addStretch(1);
+            mid->addLayout(rl);
+        }
+        auto* line = new Label(pickerLine(s, spec), Label::Style::Caption, Theme::Role::Text2);
+        line->setWordWrap(true);
+        mid->addWidget(line);
+        h->addLayout(mid, 1);
+        if (chosen)
+            h->addWidget(new IconView(QStringLiteral("check"), Theme::Role::Accent, 14), 0, Qt::AlignVCenter);
+        if (st.state == S::NotInstalled || st.state == S::Failed) {
+            auto* install = new Button(st.state == S::Failed ? QStringLiteral("重试") : QStringLiteral("安装"), Button::Variant::Secondary,
+                                       Button::Size::Tiny, QStringLiteral("download"));
+            install->setObjectName(QStringLiteral("runsWithInstall-") + spec.id);
+            QObject::connect(install, &Button::clicked, this, std::move(onInstall));
+            h->addWidget(install, 0, Qt::AlignVCenter);
+        }
+        connect(&Theme::instance(), &Theme::changed, this, qOverload<>(&QWidget::update));
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        if (!m_chosen && !(m_hover && m_pickable))
+            return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(m_chosen ? Theme::color(Theme::Role::AccentSoft) : Theme::color(Theme::Role::Hover));
+        p.drawRoundedRect(QRectF(rect()), Metrics::RadiusLg, Metrics::RadiusLg);
+    }
+    void enterEvent(QEnterEvent*) override { m_hover = true; update(); }
+    void leaveEvent(QEvent*) override { m_hover = false; update(); }
+    void mouseReleaseEvent(QMouseEvent* e) override
+    {
+        if (e->button() == Qt::LeftButton && m_pickable && rect().contains(e->position().toPoint()))
+            m_onPick();
+    }
+
+private:
+    bool m_chosen;
+    bool m_pickable = false;
+    bool m_hover = false;
+    std::function<void()> m_onPick;
+};
+
+// The picker: a card under the selector over a transparent layer that closes it on any click outside.
+class RunsWithPopover : public QWidget {
+public:
+    RunsWithPopover(QWidget* window, QWidget* anchor)
+        : QWidget(window)
+        , m_anchor(anchor)
+        , m_card(new Card(Card::Kind::Surface, Metrics::RadiusXl))
+    {
+        setObjectName(QStringLiteral("runsWithPicker"));
+        setAttribute(Qt::WA_DeleteOnClose);
+        setFocusPolicy(Qt::StrongFocus);
+        m_card->setParent(this);
+        m_card->setObjectName(QStringLiteral("runsWithCard"));
+        window->installEventFilter(this);
+        anchor->installEventFilter(this);
+    }
+    Card* card() const { return m_card; }
+
+    void open(QScrollArea* list)
+    {
+        m_list = list;
+        place();
+        show();
+        raise();
+        setFocus();
+    }
+
+protected:
+    bool eventFilter(QObject* o, QEvent* e) override
+    {
+        if (o == m_anchor && e->type() == QEvent::Hide)
+            close();
+        else if (m_list && ((o == parentWidget() && e->type() == QEvent::Resize)
+                            || (o == m_anchor && (e->type() == QEvent::Move || e->type() == QEvent::Resize))))
+            place();
+        return QWidget::eventFilter(o, e);
+    }
+    void mousePressEvent(QMouseEvent* e) override
+    {
+        if (!m_card->geometry().contains(e->position().toPoint()))
+            close();
+    }
+    void keyPressEvent(QKeyEvent* e) override
+    {
+        if (e->key() == Qt::Key_Escape)
+            close();
+        else
+            QWidget::keyPressEvent(e);
+    }
+
+private:
+    void place()
+    {
+        setGeometry(parentWidget()->rect());
+        const QRect bounds = rect().marginsRemoved(QMargins(8, 8, 8, 8));
+        if (bounds.isEmpty())
+            return;
+        const QRect anchor(m_anchor->mapTo(parentWidget(), QPoint()), m_anchor->size());
+        const QLayout* layout = m_card->layout();
+        const auto insets = layout->contentsMargins();
+        const int gutter = m_list->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, m_list);
+        const int padding = insets.left() + insets.right() + gutter;
+        const int cardWidth = qMin(bounds.width(), qMax(460, m_list->widget()->minimumSizeHint().width() + padding));
+        const int listHeight = m_list->widget()->heightForWidth(cardWidth - padding);
+        const int chrome = (layout->hasHeightForWidth() ? layout->totalHeightForWidth(cardWidth) : m_card->sizeHint().height())
+                           - m_list->sizeHint().height();
+        const int wanted = chrome + (listHeight >= 0 ? listHeight : m_list->widget()->sizeHint().height());
+        const int below = qBound(bounds.top(), anchor.bottom() + 1 + 6, bounds.bottom() + 1);
+        const int above = qBound(bounds.top(), anchor.top() - 6, bounds.bottom() + 1);
+        const int belowRoom = bounds.bottom() + 1 - below;
+        const int aboveRoom = above - bounds.top();
+        const bool openAbove = wanted > belowRoom && aboveRoom > belowRoom;
+        const int room = openAbove ? aboveRoom : belowRoom;
+        const bool overlap = room < m_card->minimumSizeHint().height();
+        const int cardHeight = qMin(wanted, overlap ? bounds.height() : room);
+        const int aligned = anchor.center().x() < rect().center().x() ? anchor.left() : anchor.right() + 1 - cardWidth;
+        const int x = qBound(bounds.left(), aligned, bounds.right() + 1 - cardWidth);
+        const int y = overlap ? qBound(bounds.top(), below, bounds.bottom() + 1 - cardHeight)
+                              : openAbove ? above - cardHeight : below;
+        m_card->setGeometry(x, y, cardWidth, cardHeight);
+    }
+
+    QWidget* m_anchor;
+    Card* m_card;
+    QScrollArea* m_list = nullptr;
+};
+
+}
+
+RunsWithSelector::RunsWithSelector(Services& services, QWidget* parent)
+    : QWidget(parent)
+    , m_s(services)
+{
+    setObjectName(QStringLiteral("runsWith"));
+    setCursor(Qt::PointingHandCursor);
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    connect(&m_s.settings, &AppSettings::changed, this, [this] { updateGeometry(); update(); });
+    connect(&m_s.runners, &RunnerManager::changed, this, [this] { update(); });
+    connect(&Theme::instance(), &Theme::changed, this, qOverload<>(&QWidget::update));
+}
+
+void RunsWithSelector::setGame(const Game& game)
+{
+    m_game = game;
+    updateGeometry();
+    update();
+}
+
+QString RunsWithSelector::runnerId() const
+{
+    const QString id = m_s.settings.runnerFor(m_game.titleId());
+    return m_s.runners.spec(id) ? id : QString::fromLatin1(Runners::XSEmu);
+}
+
+QString RunsWithSelector::trailing() const
+{
+    return runnerId() == m_s.settings.defaultRunner() ? QStringLiteral("默认") : QString();
+}
+
+QSize RunsWithSelector::sizeHint() const
+{
+    const RunnerSpec* spec = m_s.runners.spec(runnerId());
+    const int label = QFontMetrics(Theme::font(13)).horizontalAdvance(QStringLiteral("运行方式"));
+    const int name = QFontMetrics(Theme::font(13, 600)).horizontalAdvance(spec ? spec->name : QString());
+    const QString tail = trailing();
+    const int tailW = tail.isEmpty() ? 0 : 6 + QFontMetrics(Theme::font(12)).horizontalAdvance(tail);
+    return {label + 10 + 8 + 20 + 8 + name + tailW + 8 + 12 + 10, 36};
+}
+
+void RunsWithSelector::paintEvent(QPaintEvent*)
+{
+    const RunnerSpec* spec = m_s.runners.spec(runnerId());
+    if (!spec)
+        return;
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setFont(Theme::font(13));
+    p.setPen(Theme::color(Theme::Role::Text3));
+    const int label = p.fontMetrics().horizontalAdvance(QStringLiteral("运行方式"));
+    p.drawText(QRect(0, 0, label, height()), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("运行方式"));
+
+    const QRectF box(label + 10.5, 0.5, width() - label - 11, height() - 1);
+    p.setPen(QPen(Theme::color(m_hover ? Theme::Role::BorderStrong : Theme::Role::Border), 1));
+    p.setBrush(Theme::color(Theme::Role::Surface));
+    p.drawRoundedRect(box, Metrics::RadiusLg, Metrics::RadiusLg);
+
+    int x = int(box.left()) + 8;
+    const QRect icon(x, (height() - 20) / 2, 20, 20);
+    if (spec->isBuiltIn()) {
+        p.drawPixmap(icon, Icon::appMark(20, devicePixelRatioF()));
+    } else {
+        p.setPen(Qt::NoPen);
+        p.setBrush(Theme::color(Theme::Role::Sunken));
+        p.drawRoundedRect(QRectF(icon), 5, 5);
+        Icon::paint(p, QRectF(icon), QStringLiteral("runner"), Theme::color(Theme::Role::Text2), 12);
+    }
+    x += 28;
+    p.setFont(Theme::font(13, 600));
+    p.setPen(Theme::color(Theme::Role::Text));
+    const int name = p.fontMetrics().horizontalAdvance(spec->name);
+    p.drawText(QRect(x, 0, name + 1, height()), Qt::AlignVCenter | Qt::AlignLeft, spec->name);
+    x += name;
+    const QString tail = trailing();
+    if (!tail.isEmpty()) {
+        x += 6;
+        p.setFont(Theme::font(12));
+        p.setPen(Theme::color(Theme::Role::Text3));
+        const int w = p.fontMetrics().horizontalAdvance(tail);
+        p.drawText(QRect(x, 0, w + 1, height()), Qt::AlignVCenter | Qt::AlignLeft, tail);
+    }
+    Icon::paint(p, QRectF(box.right() - 22, (height() - 12) / 2.0, 12, 12), QStringLiteral("chevron-down"), Theme::color(Theme::Role::Text3), 12);
+}
+
+void RunsWithSelector::mouseReleaseEvent(QMouseEvent* e)
+{
+    if (e->button() == Qt::LeftButton && rect().contains(e->position().toPoint()))
+        openPicker();
+}
+
+void RunsWithSelector::enterEvent(QEnterEvent*)
+{
+    m_hover = true;
+    update();
+}
+
+void RunsWithSelector::leaveEvent(QEvent*)
+{
+    m_hover = false;
+    update();
+}
+
+void RunsWithSelector::openPicker()
+{
+    if (!m_game.isValid() || !isEnabled())
+        return;
+    QWidget* win = window();
+    auto* pop = new RunsWithPopover(win, this);
+    auto* v = new QVBoxLayout(pop->card());
+    v->setContentsMargins(6, 14, 6, 10);
+    v->setSpacing(2);
+
+    auto* head = new QHBoxLayout;
+    head->setContentsMargins(12, 0, 12, 6);
+    head->addWidget(new Label(QStringLiteral("运行方式"), Label::Style::Caps, Theme::Role::Text3));
+    head->addStretch(1);
+    head->addWidget(new IconView(QStringLiteral("chip"), Theme::Role::Text3, 12));
+    auto* gpu = new Label(QStringLiteral("你的 GPU：%1").arg(m_s.hardware.gpuLabel()), Label::Style::Caption, Theme::Role::Text3);
+    gpu->setFixedWidth(qMin(300, gpu->sizeHint().width()));
+    gpu->setWordWrap(true);
+    head->addWidget(gpu);
+    v->addLayout(head);
+
+    auto* scroll = new QScrollArea;
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setWidgetResizable(true);
+    auto* content = new QWidget;
+    auto* rows = new QVBoxLayout(content);
+    rows->setContentsMargins(0, 0, 0, 0);
+    rows->setSpacing(2);
+    scroll->setWidget(content);
+    v->addWidget(scroll, 1);
+
+    const QString chosen = runnerId();
+    const QString def = m_s.settings.defaultRunner();
+    const QString recommended = RunnerUi::recommendation(m_s).runnerId;
+    const QString titleId = m_game.titleId();
+    for (const RunnerSpec* runner : RunnerUi::displayOrder(m_s)) {
+        const RunnerSpec& spec = *runner;
+        const QString id = spec.id;
+        auto pick = [this, pop, id, titleId, def] {
+            if (id == def)
+                m_s.settings.clearGameOverride(titleId, QStringLiteral("runner"));
+            else
+                m_s.settings.setGameOverride(titleId, QStringLiteral("runner"), id);
+            pop->close();
+        };
+        auto install = [this, pop, win, id] {
+            pop->close();
+            RunnerUi::confirmInstall(win, m_s, id);
+        };
+        rows->addWidget(new RunnerRow(m_s, spec, id == chosen, id == def, !spec.isBuiltIn() && id == recommended, pick, install));
+    }
+
+    auto* rule = new QFrame;
+    rule->setFixedHeight(1);
+    rule->setStyleSheet(QStringLiteral("background: %1;").arg(Theme::color(Theme::Role::Border).name(QColor::HexArgb)));
+    v->addSpacing(6);
+    v->addWidget(rule);
+    auto* foot = new QHBoxLayout;
+    foot->setContentsMargins(12, 6, 6, 0);
+    auto* applies = new Label(QStringLiteral("仅适用于 %1。").arg(m_game.title()), Label::Style::Caption, Theme::Role::Text3);
+    applies->setWordWrap(true);
+    foot->addWidget(applies, 1);
+    auto* manage = new Button(QStringLiteral("管理运行器"), Button::Variant::Link, Button::Size::Tiny);
+    manage->setObjectName(QStringLiteral("manageRunners"));
+    connect(manage, &Button::clicked, this, [this, pop] {
+        pop->close();
+        emit manageRunners();
+    });
+    foot->addWidget(manage);
+    v->addLayout(foot);
+    // an install that starts or ends elsewhere while the picker is open: show the rows as they are now
+    connect(&m_s.runners, &RunnerManager::stateChanged, pop, [this, pop] {
+        if (!pop->isVisible())
+            return; // closed already, by an earlier change in the same burst
+        pop->close();
+        QTimer::singleShot(0, this, &RunsWithSelector::openPicker);
+    });
+    pop->open(scroll);
+}
